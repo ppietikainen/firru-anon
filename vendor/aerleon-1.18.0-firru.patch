@@ -1,0 +1,721 @@
+diff --git a/aerleon/lib/nftables.py b/aerleon/lib/nftables.py
+index 92ccb8e..7c51ee7 100644
+--- a/aerleon/lib/nftables.py
++++ b/aerleon/lib/nftables.py
+@@ -250,7 +250,7 @@ class Term(aclgenerator.Term):
+             # The way we handle mixed is we call ourselves twice.
+             ipv4_list = self.PortsAndProtocols(ip4, protocol, src_ports, dst_ports, icmp_type)
+             ipv6_list = self.PortsAndProtocols(ip6, protocol, src_ports, dst_ports, icmp_type)
+-            return ipv4_list + ipv6_list
++            return list(dict.fromkeys(ipv4_list + ipv6_list))
+ 
+         if address_family == 'ip':
+             # IPv4 stuff.
+@@ -329,7 +329,10 @@ class Term(aclgenerator.Term):
+         # Base chain already allows all return traffic of
+         # state (ESTABLISHED, RELATED)
+         # This should prevent invalid, untracked packets from being accepted.
+-        if 'deny' not in term.action:
++        # Exception: icmpv6 NDP messages (neighbor/router discovery) are stateless
++        # and untracked — gating them on ct state new would drop legitimate NDP.
++        is_icmpv6_only = bool(term.protocol) and set(term.protocol) == {'icmpv6'}
++        if 'deny' not in term.action and not is_icmpv6_only:
+             options.append('ct state new')
+ 
+         # 'logging' handling.
+@@ -404,13 +407,18 @@ class Term(aclgenerator.Term):
+             for addr in address_expr:
+                 if pp_expr:
+                     for pstat in pp_expr:
+-                        if pstat.startswith('icmp type') or addr.startswith('ip '):
+-                            # Handle IPv4 ports and proto statements.
+-                            if addr.startswith('ip '):
+-                                statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
+-                        elif pstat.startswith('icmpv6 type') or addr.startswith('ip6'):
++                        if pstat.startswith('icmpv6 type'):
++                            # ICMPv6 must only pair with IPv6 address statements.
+                             if addr.startswith('ip6'):
+                                 statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
++                        elif pstat.startswith('icmp type'):
++                            # ICMPv4 must only pair with IPv4 address statements.
++                            if addr.startswith('ip '):
++                                statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
++                        elif addr.startswith('ip '):
++                            statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
++                        elif addr.startswith('ip6'):
++                            statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
+                 else:
+                     statement.append(addr + Add(options) + Add(verdict))
+         elif pp_expr:
+@@ -618,6 +626,9 @@ class Nftables(aclgenerator.ACLGenerator):
+     # Below mapping converts Aerleon HEADER native to nftables table.
+     # In Nftables 'inet' contains both IPv4 and IPv6 addresses and rules.
+     NF_TABLE_AF_MAP = {'inet': 'ip', 'inet6': 'ip6', 'mixed': 'inet'}
++    # Protocols that cannot appear in a single-family nftables table.
++    # 'inet' (mixed) is absent: it renders each family separately.
++    _AF_INCOMPATIBLE_PROTOCOLS = {'ip': frozenset(['icmpv6']), 'ip6': frozenset(['icmp'])}
+ 
+     def _BuildTokens(self) -> tuple[set[str], dict[str, set[str]]]:
+         """NFTables generator list of supported tokens and sub tokens.
+@@ -698,11 +709,29 @@ class Nftables(aclgenerator.ACLGenerator):
+             child_chains = collections.defaultdict(dict)
+             term_names = set()
+             new_terms = []
+-            # TODO: Add checks for ICMP and address families.
+             for term in terms:
+                 if term.name in term_names:
+                     raise TermError('Duplicate term name')
+                 term_names.add(term.name)
++                # Skip terms whose protocols are all incompatible with this
++                # table's address family. PortsAndProtocols drops ICMPv6 in an
++                # IPv4 table (and ICMPv4 in an IPv6 table), so such a term would
++                # otherwise render with no match statement at all -- a bare
++                # verdict matching every packet in the chain.
++                incompatible_protos = self._AF_INCOMPATIBLE_PROTOCOLS.get(nf_af)
++                if (
++                    incompatible_protos
++                    and term.protocol
++                    and set(term.protocol).issubset(incompatible_protos)
++                ):
++                    logging.warning(
++                        aclgenerator.Term.NO_AF_LOG_PROTO.substitute(
++                            term=term.name,
++                            proto=', '.join(term.protocol),
++                            af=nf_af,
++                        )
++                    )
++                    continue
+                 if term.stateless_reply:
+                     logging.warning(
+                         'WARNING: Term %s is a stateless reply ' 'term and will not be rendered.',
+diff --git a/aerleon/lib/pcap.py b/aerleon/lib/pcap.py
+index 7d27343..4a8668b 100644
+--- a/aerleon/lib/pcap.py
++++ b/aerleon/lib/pcap.py
+@@ -134,7 +134,7 @@ class Term(aclgenerator.Term):
+             return ''
+ 
+         conditions.append(
+-            self._GenerateAddrStatement(term_saddrs, self.term.source_address_exclude)
++            self._GenerateAddrStatement(term_saddrs, self.term.source_address_exclude, 'src')
+         )
+ 
+         # destination address
+@@ -149,7 +149,7 @@ class Term(aclgenerator.Term):
+             return ''
+ 
+         conditions.append(
+-            self._GenerateAddrStatement(term_daddrs, self.term.destination_address_exclude)
++            self._GenerateAddrStatement(term_daddrs, self.term.destination_address_exclude, 'dst')
+         )
+ 
+         # protocol
+@@ -236,18 +236,21 @@ class Term(aclgenerator.Term):
+         return res
+ 
+     def _GenerateAddrStatement(
+-        self, addrs: list[str | IPv6 | IPv4], exclude_addrs: list[str | IPv6 | IPv4]
++        self,
++        addrs: list[str | IPv6 | IPv4],
++        exclude_addrs: list[str | IPv6 | IPv4],
++        direction: str = 'dst',
+     ) -> str:
+         addrlist = []
+         for d in addrs:
+             if d != 'any' and str(d) != '::/0':
+-                addrlist.append(f'dst net {d}')
++                addrlist.append(f'{direction} net {d}')
+ 
+         excludes = []
+         if exclude_addrs:
+             for d in exclude_addrs:
+                 if d != 'any' and str(d) != '::/0':
+-                    excludes.append(f'not dst net {d}')
++                    excludes.append(f'not {direction} net {d}')
+                 else:
+                     # excluding 'any' doesn't really make sense ...
+                     return ''
+@@ -455,14 +458,14 @@ class PcapFilter(aclgenerator.ACLGenerator):
+                 term_str = str(term)
+                 if term_str:
+                     accept.append(str(term))
+-            accept_clause = Term.JoinConditionals(accept, 'and')
++            accept_clause = Term.JoinConditionals(accept, 'or')
+ 
+             deny = []
+             for term in deny_terms:
+                 term_str = str(term)
+                 if term_str:
+                     deny.append(str(term))
+-            deny_clause = Term.JoinConditionals(deny, 'and')
++            deny_clause = Term.JoinConditionals(deny, 'or')
+ 
+             if self._invert:
+                 target.append(Term.JoinConditionals([deny_clause, accept_clause], 'and not'))
+diff --git a/aerleon/lib/windows.py b/aerleon/lib/windows.py
+index 59afc5d..38e2360 100644
+--- a/aerleon/lib/windows.py
++++ b/aerleon/lib/windows.py
+@@ -46,7 +46,7 @@ class Term(aclgenerator.Term):
+           term: A policy.Term object to represent in windows_ipsec.
+           filter_name: The name of the filter chan to attach the term to.
+           filter_action: The default action of the filter.
+-          af: Which address family ('inet' or 'inet6') to apply the term to.
++          af: Which address family ('inet', 'inet6' or 'mixed') to apply the term to.
+ 
+         Raises:
+           UnsupportedFilterError: Filter is not supported.
+@@ -56,6 +56,10 @@ class Term(aclgenerator.Term):
+         self.filter = filter_name  # actual name of filter
+         self.default_action = filter_action
+         self.options = []
++        # Under a mixed filter an ICMP-only term still belongs to one family:
++        # icmp-type numbering and the icmp/icmpv6 keyword both depend on it.
++        if af == 'mixed' and term.protocol in (['icmp'], ['icmpv6']):
++            af = 'inet6' if term.protocol == ['icmpv6'] else 'inet'
+         self.af = af
+ 
+         if af == 'inet6':
+@@ -65,9 +69,21 @@ class Term(aclgenerator.Term):
+ 
+         self.term_name = f'{self.filter[:1]}_{self.term.name}'
+ 
++    _LOOPBACK_NETS = ('127.', '::1')
++
++    def _is_loopback_only(self, addrs):
++        """True if all addresses are loopback (127.x or ::1)."""
++        return bool(addrs) and all(str(a).startswith(self._LOOPBACK_NETS) for a in addrs)
++
+     def __str__(self) -> str:
+         ret_str = []
+ 
++        # Windows handles loopback natively — skip explicit loopback terms
++        if self._is_loopback_only(self.term.source_address) or self._is_loopback_only(
++            self.term.destination_address
++        ):
++            return ''
++
+         # Don't render icmpv6 protocol terms under inet, or icmp under inet6
+         if (self.af == 'inet6' and 'icmp' in self.term.protocol) or (
+             self.af == 'inet' and 'icmpv6' in self.term.protocol
+@@ -248,7 +264,8 @@ class WindowsGenerator(aclgenerator.ACLGenerator):
+     _DEFAULT_ACTION = 'block'
+     _TERM = Term
+ 
+-    _GOOD_AFS = ['inet', 'inet6']
++    _GOOD_AFS = ['inet', 'inet6', 'mixed']
++    _DEFAULT_AF = 'mixed'
+ 
+     def _BuildTokens(self) -> tuple[set[str], dict[str, set[str]]]:
+         """Build supported tokens for platform.
+@@ -268,12 +285,12 @@ class WindowsGenerator(aclgenerator.ACLGenerator):
+     def _TranslatePolicy(self, pol: Policy, exp_info: int) -> None:
+         """Translate a policy from objects into strings."""
+         self.windows_policies = []
+-        default_action = None
+         good_default_actions = ['permit', 'block']
+         good_options = []
+ 
+         for header, terms in pol.filters:
+             filter_type = None
++            default_action = None
+             filter_options = header.FilterOptions(self._PLATFORM)[1:]
+             filter_name = header.FilterName(self._PLATFORM)
+ 
+@@ -306,7 +323,7 @@ class WindowsGenerator(aclgenerator.ACLGenerator):
+                         )
+                     filter_type = address_family
+             if filter_type is None:
+-                filter_type = 'inet'
++                filter_type = self._DEFAULT_AF
+ 
+             # does this policy override the default filter actions?
+             for next_target in header.target:
+@@ -369,9 +386,7 @@ class WindowsGenerator(aclgenerator.ACLGenerator):
+             target.append(f": {filter_type}")
+ 
+             if default_action:
+-                raise aclgenerator.UnsupportedTargetOptionError(
+-                    'Windows generator does not support default actions'
+-                )
++                self._HandleDefaultAction(header, default_action, target)
+ 
+             # add the terms
+             for term in terms:
+@@ -386,5 +401,14 @@ class WindowsGenerator(aclgenerator.ACLGenerator):
+     def _HandlePolicyHeader(self, header: Header, target: list[str]) -> None:
+         pass
+ 
++    def _HandleDefaultAction(self, header: Header, default_action: str, target: list[str]) -> None:
++        """Render the filter's default action ('permit' or 'block').
++
++        Subclasses that can express a default action override this.
++        """
++        raise aclgenerator.UnsupportedTargetOptionError(
++            f'{self._PLATFORM} generator does not support default actions'
++        )
++
+     def _HandleTermFooter(self, header: Header, term: Term, target: list[str]) -> None:
+         pass
+diff --git a/aerleon/lib/windows_advfirewall.py b/aerleon/lib/windows_advfirewall.py
+index 4c8d1a1..13b6925 100644
+--- a/aerleon/lib/windows_advfirewall.py
++++ b/aerleon/lib/windows_advfirewall.py
+@@ -193,3 +193,22 @@ class WindowsAdvFirewall(windows.WindowsGenerator):
+ 
+     _PLATFORM = 'windows_advfirewall'
+     _TERM = Term
++
++    # netsh sets both directions in one firewallpolicy value; the direction
++    # this filter does not cover is left as notconfigured.
++    _FIREWALLPOLICY = {
++        ('in', 'block'): 'blockinbound,notconfigured',
++        ('in', 'permit'): 'allowinbound,notconfigured',
++        ('out', 'block'): 'notconfigured,blockoutbound',
++        ('out', 'permit'): 'notconfigured,allowoutbound',
++    }
++
++    def _HandleDefaultAction(self, header, default_action: str, target: list[str]) -> None:
++        direction = header.FilterName(self._PLATFORM).lower()
++        policy = self._FIREWALLPOLICY.get((direction, default_action))
++        if policy is None:
++            raise aclgenerator.UnsupportedFilterError(
++                f'Unrecognized windows_advfirewall direction: {direction}'
++            )
++        # Applies to every profile, as the generated rules do.
++        target.append(f'netsh advfirewall set allprofiles firewallpolicy {policy}')
+diff --git a/aerleon/lib/windows_ipsec.py b/aerleon/lib/windows_ipsec.py
+index 2981bb2..e189884 100644
+--- a/aerleon/lib/windows_ipsec.py
++++ b/aerleon/lib/windows_ipsec.py
+@@ -214,6 +214,7 @@ class WindowsIPSec(windows.WindowsGenerator):
+     _POLICY_SUFFIX = '-policy'
+ 
+     _GOOD_AFS = ['inet']
++    _DEFAULT_AF = 'inet'
+ 
+     def _BuildTokens(self) -> tuple[set[str], dict[str, set[str]]]:
+         """Build supported tokens for platform.
+diff --git a/docs/reference/generators.md b/docs/reference/generators.md
+index a01376d..ea17228 100644
+--- a/docs/reference/generators.md
++++ b/docs/reference/generators.md
+@@ -1647,13 +1647,28 @@ The Windows Advanced Firewall header designation has the following format:
+ 
+ ```yaml
+ targets:
+-    windows_advfirewall: {out|in} {inet|inet6|mixed}
++    windows_advfirewall: {out|in} {inet|inet6|mixed} {permit|block}
+ ```
+ 
+ * _out_: Specifies that the direction of packet flow is out. (default)
+ * _in_: Specifies that the direction of packet flow is in.
+ * _inet_: specifies that the resulting filter should only render IPv4 addresses.
+ * _inet6_: specifies that the resulting filter should only render IPv6 addresses.
++* _mixed_: render both address families from one filter. (default)
++
++netsh accepts IPv4 and IPv6 addresses in the same `remoteip`/`localip` list, so
++a `mixed` filter renders each term once with all of its addresses. `icmp` and
++`icmpv6` both render; under `inet` only `icmp` does, and under `inet6` only
++`icmpv6`.
++
++* _permit_ / _block_: set the default action for this direction on all
++  profiles, rendered as `netsh advfirewall set allprofiles firewallpolicy`.
++  The other direction is left `notconfigured`. Optional; without it the host's
++  existing default is unchanged.
++
++A `block` default is the way to express default deny. A final deny-all term
++does not work on Windows: block rules take precedence over allow rules, so it
++would block the traffic the earlier terms allow.
+ 
+ ### Term Format
+ 
+diff --git a/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables-mixed-icmp.nft.ref b/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables-mixed-icmp.nft.ref
+index 6fa1aa5..629fc73 100644
+--- a/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables-mixed-icmp.nft.ref
++++ b/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables-mixed-icmp.nft.ref
+@@ -24,19 +24,16 @@ table inet filtering_policies {
+     }
+     chain test-icmp-type-ip6 {
+         comment "IPv6 icmp-type test"
+-        icmpv6 type { mld-listener-done, nd-router-solicit, nd-router-advert } ct state new accept
++        icmpv6 type { mld-listener-done, nd-router-solicit, nd-router-advert } accept
+     }
+     chain full-combo-term {
+         comment "Test src/dest 80 - No addresses"
+         ip saddr 1.1.1.1/32 ip daddr { 8.8.4.4/32, 8.8.8.8/32 } tcp sport 80 tcp dport 80 ct state new accept
+-        ip saddr 1.1.1.1/32 ip daddr { 8.8.4.4/32, 8.8.8.8/32 } tcp sport 80 tcp dport 80 ct state new accept
+-        ip6 saddr 2606:4700:4700::1111/128 ip6 daddr { 2001:4860:4860::8844/128, 2001:4860:4860::8888/128 } tcp sport 80 tcp dport 80 ct state new accept
+         ip6 saddr 2606:4700:4700::1111/128 ip6 daddr { 2001:4860:4860::8844/128, 2001:4860:4860::8888/128 } tcp sport 80 tcp dport 80 ct state new accept
+     }
+     chain base-traceroute-in {
+         comment "Ensure we can output a port-range."
+         udp sport 33434-33534 udp dport 1024-65535 ct state new accept
+-        udp sport 33434-33534 udp dport 1024-65535 ct state new accept
+     }
+     chain root0 {
+         comment "This policy expected to test every combination of REQUIRED keywords."
+diff --git a/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables-mixed-multiple-headers-combo.nft.ref b/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables-mixed-multiple-headers-combo.nft.ref
+index 8b78635..3eeea55 100644
+--- a/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables-mixed-multiple-headers-combo.nft.ref
++++ b/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables-mixed-multiple-headers-combo.nft.ref
+@@ -37,13 +37,11 @@ table inet filtering_policies {
+     }
+     chain test-icmp-type-ip6 {
+         comment "IPv6 icmp-type test"
+-        icmpv6 type { mld-listener-done, nd-router-solicit, nd-router-advert } ct state new accept
++        icmpv6 type { mld-listener-done, nd-router-solicit, nd-router-advert } accept
+     }
+     chain full-combo-term {
+         comment "Test src/dest 80 - with addresses"
+         ip saddr 1.1.1.1/32 ip daddr { 8.8.4.4/32, 8.8.8.8/32 } tcp sport 80 tcp dport 80 ct state new accept
+-        ip saddr 1.1.1.1/32 ip daddr { 8.8.4.4/32, 8.8.8.8/32 } tcp sport 80 tcp dport 80 ct state new accept
+-        ip6 saddr 2606:4700:4700::1111/128 ip6 daddr { 2001:4860:4860::8844/128, 2001:4860:4860::8888/128 } tcp sport 80 tcp dport 80 ct state new accept
+         ip6 saddr 2606:4700:4700::1111/128 ip6 daddr { 2001:4860:4860::8844/128, 2001:4860:4860::8888/128 } tcp sport 80 tcp dport 80 ct state new accept
+     }
+     chain multi-all-families {
+@@ -54,7 +52,6 @@ table inet filtering_policies {
+     chain base-traceroute-in {
+         comment "Ensure we can output a port-range."
+         udp sport 33434-33534 udp dport 1024-65535 ct state new accept
+-        udp sport 33434-33534 udp dport 1024-65535 ct state new accept
+     }
+     chain root2 {
+         comment "Noverbose + custom priority policy example"
+diff --git a/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables.nft.ref b/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables.nft.ref
+index 28ba407..660715b 100644
+--- a/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables.nft.ref
++++ b/tests/regression/demo/TestRegressionDemo.testSmokeTest.sample_nftables.nft.ref
+@@ -12,11 +12,9 @@ table inet filtering_policies {
+     }
+     chain full-tuple-term {
+         ip saddr { 200.1.1.1/32, 200.1.1.2/32 } ip daddr { 8.8.4.4/32, 8.8.8.8/32 } tcp sport 53 tcp dport 53 ct state new accept
+-        ip saddr { 200.1.1.1/32, 200.1.1.2/32 } ip daddr { 8.8.4.4/32, 8.8.8.8/32 } tcp sport 53 tcp dport 53 ct state new accept
+     }
+     chain ssh-deny {
+         tcp dport { 22, 53 } drop
+-        tcp dport { 22, 53 } drop
+     }
+     chain source-address-term {
+         ip saddr { 0.0.0.0/8, 0.0.0.0/8, 10.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 224.0.0.0/4, 240.0.0.0/4, 240.0.0.0/4 } drop
+@@ -59,10 +57,6 @@ table ip filtering_policies {
+         comment "IPv4 icmp-type test"
+         icmp type { echo-request, echo-reply } ct state new accept
+     }
+-    chain test-icmp-type-ip6 {
+-        comment "IPv6 icmp-type test"
+-        ct state new accept
+-    }
+     chain test-protocol-udp {
+         comment "All UDP traffic for both IPv4 and IPv6."
+         ip protocol udp ct state new accept
+@@ -94,7 +88,6 @@ table ip filtering_policies {
+         ct state established,related accept
+         jump test-icmp
+         jump test-icmp-type-ip4
+-        jump test-icmp-type-ip6
+         jump test-protocol-udp
+         jump test-protocol-tcp
+         jump test-port-snmp
+diff --git a/tests/regression/nftables/nftables_test.py b/tests/regression/nftables/nftables_test.py
+index af0e7d8..792de97 100644
+--- a/tests/regression/nftables/nftables_test.py
++++ b/tests/regression/nftables/nftables_test.py
+@@ -154,6 +154,35 @@ header {
+ }
+ """
+ 
++GOOD_HEADER_INET_INPUT = """
++header {
++  target:: nftables inet INPUT
++}
++"""
++
++ICMPV6_ONLY_TERM = """
++term icmpv6-only {
++  protocol:: icmpv6
++  icmp-type:: router-solicit router-advertisement
++  action:: accept
++}
++"""
++
++ICMP_ONLY_TERM = """
++term icmp-only {
++  protocol:: icmp
++  icmp-type:: echo-request echo-reply
++  action:: accept
++}
++"""
++
++ICMPV6_PLUS_TCP_TERM = """
++term icmpv6-plus-tcp {
++  protocol:: icmpv6 tcp
++  action:: accept
++}
++"""
++
+ ESTABLISHED_OPTION_TERM = """
+ term established-term {
+   protocol:: udp
+@@ -409,7 +438,7 @@ class NftablesTest(parameterized.TestCase):
+             [(3199, 3199)],
+             [(80, 80)],
+             [],
+-            ['tcp sport 3199 tcp dport 80', 'tcp sport 3199 tcp dport 80'],
++            ['tcp sport 3199 tcp dport 80'],
+         ),
+         (
+             'inet',
+@@ -417,7 +446,7 @@ class NftablesTest(parameterized.TestCase):
+             [(3199, 3199)],
+             [],
+             [],
+-            ['tcp sport 3199', 'tcp sport 3199'],
++            ['tcp sport 3199'],
+         ),
+         (
+             'inet',
+@@ -425,7 +454,7 @@ class NftablesTest(parameterized.TestCase):
+             [],
+             [(80, 80)],
+             [],
+-            ['tcp dport 80', 'tcp dport 80'],
++            ['tcp dport 80'],
+         ),
+         ('inet', ['tcp'], [], [], [], ['ip protocol tcp', 'meta l4proto tcp']),
+         ('ip6', ['tcp'], [], [], [], ['meta l4proto tcp']),
+@@ -437,11 +466,127 @@ class NftablesTest(parameterized.TestCase):
+             [],
+             ['ip protocol { tcp, udp }', 'meta l4proto { tcp, udp }'],
+         ),
++        # mixed AF with icmp+icmpv6 — both types present, use multi-element list
++        # to avoid single-item Add() path; verifies v4/v6 separation
++        (
++            'inet',
++            ['icmp', 'icmpv6'],
++            [],
++            [],
++            ['echo-request', 'echo-reply'],
++            ['icmp type { echo-request, echo-reply }', 'icmpv6 type { echo-request, echo-reply }'],
++        ),
++        # icmp-only on mixed should not produce icmpv6
++        (
++            'inet',
++            ['icmp'],
++            [],
++            [],
++            ['echo-request', 'echo-reply'],
++            ['icmp type { echo-request, echo-reply }'],
++        ),
++        # icmpv6-only on mixed should not produce icmp
++        (
++            'inet',
++            ['icmpv6'],
++            [],
++            [],
++            ['echo-request', 'echo-reply'],
++            ['icmpv6 type { echo-request, echo-reply }'],
++        ),
+     )
+     def testPortsAndProtocols(self, af, proto, src_p, dst_p, icmp_type, expected):
+         result = self.dummyterm.PortsAndProtocols(af, proto, src_p, dst_p, icmp_type)
+         self.assertEqual(result, expected)
+ 
++    def testIcmpv6OnlyTermSkippedInIPv4Table(self):
++        """An icmpv6-only term must not render in an inet (IPv4) filter.
++
++        PortsAndProtocols drops icmpv6 in an IPv4 table, which previously left
++        the term with no match statement -- rendering a bare verdict that
++        matched every packet reaching the chain.
++        """
++        nft = str(
++            nftables.Nftables(
++                policy.ParsePolicy(GOOD_HEADER_INET_INPUT + ICMPV6_ONLY_TERM, self.naming),
++                EXP_INFO,
++            )
++        )
++        self.assertNotIn('icmpv6-only', nft, f'AF-incompatible term was rendered:\n{nft}')
++        for line in nft.splitlines():
++            self.assertNotEqual(line.strip(), 'accept', f'bare accept rule emitted:\n{nft}')
++
++    def testIcmpOnlyTermSkippedInIPv6Table(self):
++        """The symmetric case: an icmp-only term must not render in inet6."""
++        nft = str(
++            nftables.Nftables(
++                policy.ParsePolicy(GOOD_HEADER_1 + ICMP_ONLY_TERM, self.naming), EXP_INFO
++            )
++        )
++        self.assertNotIn('icmp-only', nft, f'AF-incompatible term was rendered:\n{nft}')
++        for line in nft.splitlines():
++            self.assertNotEqual(line.strip(), 'accept', f'bare accept rule emitted:\n{nft}')
++
++    def testIcmpv6OnlyTermOmitsConntrackState(self):
++        """icmpv6-only terms must not be gated on 'ct state new'.
++
++        NDP (neighbor/router discovery) is stateless and untracked, so requiring
++        conntrack state new would drop legitimate NDP traffic. The rule must
++        still carry its icmpv6 type match.
++        """
++        nft = str(
++            nftables.Nftables(
++                policy.ParsePolicy(GOOD_HEADER_1 + ICMPV6_ONLY_TERM, self.naming), EXP_INFO
++            )
++        )
++        rules = [l.strip() for l in nft.splitlines() if l.strip().startswith('icmpv6 type')]
++        self.assertTrue(rules, f'icmpv6 rule not rendered:\n{nft}')
++        for rule in rules:
++            self.assertNotIn('ct state new', rule, f'NDP gated on conntrack: {rule!r}')
++            self.assertTrue(rule.endswith('accept'), f'unexpected verdict: {rule!r}')
++
++    def testNonIcmpv6TermKeepsConntrackState(self):
++        """Ordinary terms must still be gated on 'ct state new'."""
++        nft = str(
++            nftables.Nftables(
++                policy.ParsePolicy(GOOD_HEADER_INET_INPUT + GOOD_TERM_1, self.naming), EXP_INFO
++            )
++        )
++        self.assertIn('ct state new', nft, f'conntrack state dropped from tcp term:\n{nft}')
++
++    def testPartiallyCompatibleTermStillRenders(self):
++        """A term keeping at least one compatible protocol must still render."""
++        nft = str(
++            nftables.Nftables(
++                policy.ParsePolicy(GOOD_HEADER_INET_INPUT + ICMPV6_PLUS_TCP_TERM, self.naming),
++                EXP_INFO,
++            )
++        )
++        self.assertIn('icmpv6-plus-tcp', nft, f'compatible term was dropped:\n{nft}')
++        self.assertIn('ip protocol tcp', nft, f'tcp match missing:\n{nft}')
++        self.assertNotIn('icmpv6', nft.split('chain icmpv6-plus-tcp')[1].split('}')[0])
++
++    def testGroupExpressionsNoMixedAFCrossPairing(self):
++        """ip saddr must never pair with icmpv6 type, ip6 saddr never with icmp type."""
++        address_expr = [
++            'ip saddr 10.0.0.1/32',
++            'ip6 saddr 2001:db8::1/128',
++        ]
++        pp_expr = ['icmp type echo-request', 'icmpv6 type echo-request']
++        result = self.dummyterm.GroupExpressions(address_expr, pp_expr, '', 'accept')
++        for rule in result:
++            self.assertFalse(
++                'ip saddr' in rule and 'icmpv6' in rule,
++                f"Cross-pairing: ip saddr with icmpv6 in rule: {rule!r}",
++            )
++            self.assertFalse(
++                'ip6 saddr' in rule
++                and rule.lstrip().startswith('ip6')
++                and 'icmp type' in rule
++                and 'icmpv6' not in rule,
++                f"Cross-pairing: ip6 saddr with icmp (v4) in rule: {rule!r}",
++            )
++
+     @parameterized.parameters(
+         'chain_name input 0 inet extraneous_target_option',
+         'ip6 OUTPUT 300 400' 'mixed input',  # pylint: disable=implicit-str-concat
+diff --git a/tests/regression/windows_advfirewall/windows_advfirewall_test.py b/tests/regression/windows_advfirewall/windows_advfirewall_test.py
+index c184dac..c7da01a 100644
+--- a/tests/regression/windows_advfirewall/windows_advfirewall_test.py
++++ b/tests/regression/windows_advfirewall/windows_advfirewall_test.py
+@@ -112,6 +112,35 @@ term good-term-icmpv6 {
+ }
+ """
+ 
++GOOD_TERM_ICMPV6_TYPES = """
++term good-term-icmpv6-types {
++  protocol:: icmpv6
++  icmp-type:: neighbor-solicit
++  action:: accept
++}
++"""
++
++GOOD_HEADER_IN_MIXED = """
++header {
++  comment:: "mixed test acl"
++  target:: windows_advfirewall in mixed
++}
++"""
++
++GOOD_HEADER_IN_BLOCK = """
++header {
++  comment:: "default block in"
++  target:: windows_advfirewall in block
++}
++"""
++
++GOOD_HEADER_OUT_PERMIT = """
++header {
++  comment:: "default permit out"
++  target:: windows_advfirewall out permit
++}
++"""
++
+ BAD_TERM_ICMP = """
+ term test-icmp {
+   icmp-type:: echo-request echo-reply
+@@ -485,6 +514,66 @@ class WindowsAdvFirewallTest(absltest.TestCase):
+                 term.filter = 'input'
+         self.assertRaises(aclgenerator.UnsupportedFilterError, str, acl)
+ 
++    def _Render(self, header, *terms):
++        acl = windows_advfirewall.WindowsAdvFirewall(
++            policy.ParsePolicy(header + ''.join(terms), self.naming), EXP_INFO
++        )
++        return self._RuleLines(str(acl))
++
++    def testDefaultAddressFamilyIsMixed(self):
++        """A header without an address family renders icmpv6, as mixed does.
++
++        The default used to be inet, which silently dropped icmpv6 terms from
++        a filter that otherwise rendered IPv6 addresses.
++        """
++        rules = self._Render(GOOD_HEADER_IN_DEDUP, GOOD_TERM_ICMP, GOOD_TERM_ICMPV6)
++        self.assertIn('protocol=icmpv4', ' '.join(rules))
++        self.assertIn('protocol=icmpv6', ' '.join(rules))
++
++    def testMixedRendersBothFamiliesInOneRule(self):
++        self.naming._ParseLine('SRC_NET = 10.0.0.0/8 2001:db8::/32', 'networks')
++        self.naming._ParseLine('HTTPS = 443/tcp', 'services')
++        rules = self._Render(GOOD_HEADER_IN_MIXED, DEDUP_TERM)
++        self.assertEqual(len(rules), 1, f'expected a single rule, got: {rules}')
++        self.assertIn('remoteip=10.0.0.0/8,2001:db8::/32', rules[0])
++
++    def testMixedIcmpTypesUseTermFamily(self):
++        """icmp-type numbering follows the ICMP protocol under mixed."""
++        rules = self._Render(GOOD_HEADER_IN_MIXED, GOOD_TERM_ICMP_TYPES, GOOD_TERM_ICMPV6_TYPES)
++        joined = ' '.join(rules)
++        self.assertIn('protocol=icmpv4:0,any', joined)
++        self.assertIn('protocol=icmpv6:135,any', joined)
++
++    def testInetStillDropsIcmpv6(self):
++        rules = self._Render(GOOD_HEADER_IN, GOOD_TERM_ICMP, GOOD_TERM_ICMPV6)
++        self.assertIn('protocol=icmpv4', ' '.join(rules))
++        self.assertNotIn('icmpv6', ' '.join(rules))
++
++    def _Policy(self, header, *terms):
++        acl = windows_advfirewall.WindowsAdvFirewall(
++            policy.ParsePolicy(header + ''.join(terms), self.naming), EXP_INFO
++        )
++        return [line for line in str(acl).splitlines() if line.startswith('netsh advfirewall set')]
++
++    def testDefaultActionBlockIn(self):
++        lines = self._Policy(GOOD_HEADER_IN_BLOCK, GOOD_SIMPLE)
++        self.assertEqual(
++            lines, ['netsh advfirewall set allprofiles firewallpolicy blockinbound,notconfigured']
++        )
++
++    def testDefaultActionPermitOut(self):
++        lines = self._Policy(GOOD_HEADER_OUT_PERMIT, GOOD_SIMPLE)
++        self.assertEqual(
++            lines, ['netsh advfirewall set allprofiles firewallpolicy notconfigured,allowoutbound']
++        )
++
++    def testDefaultActionDoesNotCarryToNextFilter(self):
++        """A default action on one filter must not apply to the filters after it."""
++        lines = self._Policy(GOOD_HEADER_IN_BLOCK + GOOD_SIMPLE + GOOD_HEADER_OUT, GOOD_SIMPLE)
++        self.assertEqual(
++            lines, ['netsh advfirewall set allprofiles firewallpolicy blockinbound,notconfigured']
++        )
++
+     def testBuildTokens(self):
+         pol1 = windows_advfirewall.WindowsAdvFirewall(
+             policy.ParsePolicy(GOOD_HEADER_IN + GOOD_SIMPLE, self.naming), EXP_INFO
