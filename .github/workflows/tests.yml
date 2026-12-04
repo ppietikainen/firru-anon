@@ -1,6 +1,6 @@
 # The test suite, on every push and pull request, on the oldest and a recent
-# Python firru supports, from a regular install of the dependencies (the
-# Aerleon fork comes from git).
+# Python firru supports. Aerleon is the stock 1.18.0 release with
+# vendor/aerleon-1.18.0-firru.patch applied (vendor/README.md).
 #
 # A second job rebuilds the fleet examples from the runs in examples/baselines/
 # and compares them with examples/*/expected/ (examples/check.sh).
@@ -23,6 +23,11 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
+      - name: Install patched Aerleon
+        run: |
+          git clone --branch 1.18.0 --depth 1 https://github.com/aerleon/aerleon.git /tmp/aerleon
+          git -C /tmp/aerleon apply "$GITHUB_WORKSPACE/vendor/aerleon-1.18.0-firru.patch"
+          pip install /tmp/aerleon
       - name: Install
         run: pip install '.[test]'
       - name: Test
@@ -35,6 +40,11 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      - name: Install patched Aerleon
+        run: |
+          git clone --branch 1.18.0 --depth 1 https://github.com/aerleon/aerleon.git /tmp/aerleon
+          git -C /tmp/aerleon apply "$GITHUB_WORKSPACE/vendor/aerleon-1.18.0-firru.patch"
+          pip install /tmp/aerleon
       - name: Install
         run: pip install .
       - name: Rebuild the examples
