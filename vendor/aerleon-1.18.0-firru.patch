@@ -1,5 +1,5 @@
 diff --git a/aerleon/lib/nftables.py b/aerleon/lib/nftables.py
-index 92ccb8e..7c51ee7 100644
+index 92ccb8e..b7a8c82 100644
 --- a/aerleon/lib/nftables.py
 +++ b/aerleon/lib/nftables.py
 @@ -250,7 +250,7 @@ class Term(aclgenerator.Term):
@@ -23,7 +23,7 @@ index 92ccb8e..7c51ee7 100644
              options.append('ct state new')
  
          # 'logging' handling.
-@@ -404,13 +407,18 @@ class Term(aclgenerator.Term):
+@@ -404,13 +407,22 @@ class Term(aclgenerator.Term):
              for addr in address_expr:
                  if pp_expr:
                      for pstat in pp_expr:
@@ -32,22 +32,28 @@ index 92ccb8e..7c51ee7 100644
 -                            if addr.startswith('ip '):
 -                                statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
 -                        elif pstat.startswith('icmpv6 type') or addr.startswith('ip6'):
-+                        if pstat.startswith('icmpv6 type'):
-+                            # ICMPv6 must only pair with IPv6 address statements.
-                             if addr.startswith('ip6'):
-                                 statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
-+                        elif pstat.startswith('icmp type'):
-+                            # ICMPv4 must only pair with IPv4 address statements.
-+                            if addr.startswith('ip '):
-+                                statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
-+                        elif addr.startswith('ip '):
-+                            statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
-+                        elif addr.startswith('ip6'):
+-                            if addr.startswith('ip6'):
+-                                statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
++                        # A statement that only one family can match pairs
++                        # only with that family's addresses: nft rejects
++                        # `ip6 daddr ... ip protocol icmp` outright ("conflicting
++                        # network layer protocols"), and an ICMPv6 match on an
++                        # IPv4 address matches nothing. Other statements
++                        # (ports, meta l4proto) pair with both.
++                        if pstat.startswith(('icmp type', 'ip protocol')):
++                            family = 'ip '
++                        elif pstat.startswith(('icmpv6 type', 'meta l4proto icmpv6')):
++                            family = 'ip6'
++                        else:
++                            family = None
++                        if family and not addr.startswith(family):
++                            continue
++                        if addr.startswith('ip ') or addr.startswith('ip6'):
 +                            statement.append(addr + Add(pstat) + Add(options) + Add(verdict))
                  else:
                      statement.append(addr + Add(options) + Add(verdict))
          elif pp_expr:
-@@ -618,6 +626,9 @@ class Nftables(aclgenerator.ACLGenerator):
+@@ -618,6 +630,9 @@ class Nftables(aclgenerator.ACLGenerator):
      # Below mapping converts Aerleon HEADER native to nftables table.
      # In Nftables 'inet' contains both IPv4 and IPv6 addresses and rules.
      NF_TABLE_AF_MAP = {'inet': 'ip', 'inet6': 'ip6', 'mixed': 'inet'}
@@ -57,7 +63,7 @@ index 92ccb8e..7c51ee7 100644
  
      def _BuildTokens(self) -> tuple[set[str], dict[str, set[str]]]:
          """NFTables generator list of supported tokens and sub tokens.
-@@ -698,11 +709,29 @@ class Nftables(aclgenerator.ACLGenerator):
+@@ -698,11 +713,29 @@ class Nftables(aclgenerator.ACLGenerator):
              child_chains = collections.defaultdict(dict)
              term_names = set()
              new_terms = []
@@ -418,7 +424,7 @@ index 28ba407..660715b 100644
          jump test-protocol-tcp
          jump test-port-snmp
 diff --git a/tests/regression/nftables/nftables_test.py b/tests/regression/nftables/nftables_test.py
-index af0e7d8..792de97 100644
+index af0e7d8..96c02ae 100644
 --- a/tests/regression/nftables/nftables_test.py
 +++ b/tests/regression/nftables/nftables_test.py
 @@ -154,6 +154,35 @@ header {
@@ -484,7 +490,7 @@ index af0e7d8..792de97 100644
          ),
          ('inet', ['tcp'], [], [], [], ['ip protocol tcp', 'meta l4proto tcp']),
          ('ip6', ['tcp'], [], [], [], ['meta l4proto tcp']),
-@@ -437,11 +466,127 @@ class NftablesTest(parameterized.TestCase):
+@@ -437,11 +466,149 @@ class NftablesTest(parameterized.TestCase):
              [],
              ['ip protocol { tcp, udp }', 'meta l4proto { tcp, udp }'],
          ),
@@ -608,6 +614,28 @@ index af0e7d8..792de97 100644
 +                and 'icmpv6' not in rule,
 +                f"Cross-pairing: ip6 saddr with icmp (v4) in rule: {rule!r}",
 +            )
++
++    def testGroupExpressionsPairsBareIcmpWithItsOwnFamily(self):
++        """A mixed `protocol: icmp` term with no icmp-type renders `ip protocol
++        icmp`, which nft refuses next to an ip6 address."""
++        address_expr = ['ip daddr 192.0.2.1/32', 'ip6 daddr 2001:db8::1/128']
++        result = self.dummyterm.GroupExpressions(address_expr, ['ip protocol icmp'], '', 'accept')
++        self.assertEqual(result, ['ip daddr 192.0.2.1/32 ip protocol icmp accept'])
++        result = self.dummyterm.GroupExpressions(
++            address_expr, ['meta l4proto icmpv6'], '', 'accept'
++        )
++        self.assertEqual(result, ['ip6 daddr 2001:db8::1/128 meta l4proto icmpv6 accept'])
++
++    def testGroupExpressionsPairsPortsWithBothFamilies(self):
++        address_expr = ['ip daddr 192.0.2.1/32', 'ip6 daddr 2001:db8::1/128']
++        result = self.dummyterm.GroupExpressions(address_expr, ['tcp dport 22'], '', 'accept')
++        self.assertEqual(
++            result,
++            [
++                'ip daddr 192.0.2.1/32 tcp dport 22 accept',
++                'ip6 daddr 2001:db8::1/128 tcp dport 22 accept',
++            ],
++        )
 +
      @parameterized.parameters(
          'chain_name input 0 inet extraneous_target_option',
